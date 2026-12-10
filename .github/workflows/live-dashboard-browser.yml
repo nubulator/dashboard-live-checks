@@ -4,6 +4,9 @@ on:
     - cron: '35 6,18 * * *'
       timezone: America/New_York
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths: [.github/workflows/live-dashboard-browser.yml]
   push:
     branches: [main]
     paths: [.github/workflows/live-dashboard-browser.yml]
@@ -37,6 +40,7 @@ jobs:
           await context.routeWebSocket('**/*', socket => socket.close());
           const report = [];
           const problems = new Set();
+          const failedControls = [];
           const safeUrl = value => {
             const url = new URL(value);
             return url.origin + url.pathname;
@@ -60,13 +64,16 @@ jobs:
             });
             const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 });
             if (!response?.ok()) throw Error('Navigation failed: ' + url + ' (' + response?.status() + ')');
-            await page.waitForFunction(() => document.body?.innerText.trim().length > 30, { timeout: 15000 });
+            await page.waitForFunction(() => document.body?.innerText.trim().length > 30, null, { timeout: 15000 });
             report.push('Rendered ' + safeUrl(page.url()) + ' — ' + await page.title());
             return page;
           }
-          async function control(label, action) {
+          async function control(label, action, required = true) {
             try { report.push(label + ': ' + await action()); }
-            catch (error) { report.push(label + ': ' + error.message.split('\n')[0]); }
+            catch (error) {
+              report.push(label + ': ' + error.message.split('\n')[0]);
+              if (required) failedControls.push(label);
+            }
           }
           async function dashboard(url, label, next) {
             const page = await open(url);
@@ -79,7 +86,7 @@ jobs:
                 return node && Math.abs(node.getBoundingClientRect().x - start) > 2;
               }, before, { timeout: 5000 });
               return 'headlines populated and moving';
-            });
+            }, false);
             await control(label + ' weather', async () => {
               // Both dashboards fetch weather asynchronously; Garage starts after 4.8s.
               // Do not report a missing temperature while initial loading is still in progress.
@@ -101,7 +108,11 @@ jobs:
               const slide = page.locator('#fun-feature, #garage-fun-content');
               const before = await slide.innerText({ timeout: 6000 });
               await page.getByRole('button', { name: next }).click({ timeout: 6000 });
-              return before === await slide.innerText() ? 'content did not change' : 'content advanced';
+              await page.waitForFunction(previous => {
+                const slide = document.querySelector('#fun-feature, #garage-fun-content');
+                return slide && slide.innerText !== previous;
+              }, before, { timeout: 6000 });
+              return 'content advanced';
             });
             await control(label + ' Daily Line', async () => {
               // The sports toolbar's DAILY LINE button is hidden on some TV layouts.
@@ -139,11 +150,18 @@ jobs:
             ]);
             for (const result of dashboards) if (result.status === 'rejected') throw result.reason;
             const room = await open(basement + 'games.html');
-            const filenames = ['kings', 'euchre', 'trivia', 'music', 'survey', 'casino', 'last-call', 'bernie'];
+            const filenames = ['kings', 'euchre', 'trivia', 'music', 'survey', 'casino', 'last-call', 'bernie', 'test-games'];
             for (const name of filenames) {
               const link = room.locator('a[href$="/' + name + '.html"], a[href="' + name + '.html"]').first();
               const href = await link.getAttribute('href', { timeout: 6000 });
               const game = await open(new URL(href, room.url()).href);
+              if (name === 'test-games') {
+                const familyLink = game.getByRole('link', { name: /open the family room/i });
+                const familyHref = await familyLink.getAttribute('href', { timeout: 6000 });
+                const family = await open(new URL(familyHref, game.url()).href);
+                await family.getByRole('link', { name: /Game Room/i }).first().waitFor();
+                await family.close();
+              }
               if (name === 'bernie') {
                 await game.getByRole('heading', { name: /Bernie Bernie/i }).waitFor({ timeout: 15000 });
                 report.push('Bernie Bernie redirect rendered the external landing screen');
@@ -158,6 +176,7 @@ jobs:
               await game.close();
             }
             report.push('Unattended Chromium navigation completed');
+            if (failedControls.length) throw Error('Failed dashboard controls: ' + failedControls.join(', '));
           } finally {
             const output = [...report, ...[...problems].slice(0, 35)].map(line => '- ' + line).join('\n');
             console.log(output);
