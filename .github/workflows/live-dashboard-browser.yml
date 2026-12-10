@@ -150,11 +150,18 @@ jobs:
             ]);
             for (const result of dashboards) if (result.status === 'rejected') throw result.reason;
             const room = await open(basement + 'games.html');
-            const filenames = ['kings', 'euchre', 'trivia', 'music', 'survey', 'casino', 'last-call', 'bernie', 'house-rules', 'test-games'];
+            const filenames = ['kings', 'euchre', 'trivia', 'music', 'survey', 'casino', 'last-call', 'bernie', 'test-games'];
             for (const name of filenames) {
               const link = room.locator('a[href$="/' + name + '.html"], a[href="' + name + '.html"]').first();
               const href = await link.getAttribute('href', { timeout: 6000 });
               const game = await open(new URL(href, room.url()).href);
+              if (name === 'test-games') {
+                const familyLink = game.getByRole('link', { name: /open the family room/i });
+                const familyHref = await familyLink.getAttribute('href', { timeout: 6000 });
+                const family = await open(new URL(familyHref, game.url()).href);
+                await family.getByRole('link', { name: /Game Room/i }).first().waitFor();
+                await family.close();
+              }
               if (name === 'bernie') {
                 await game.getByRole('heading', { name: /Bernie Bernie/i }).waitFor({ timeout: 15000 });
                 report.push('Bernie Bernie redirect rendered the external landing screen');
