@@ -213,7 +213,7 @@ jobs:
               const response = await page.goto(origin + pathname, { waitUntil: 'domcontentloaded', timeout: 30000 });
               assert.ok(response?.ok(), 'HTTP ' + response?.status());
               await inspect(page);
-              assert.deepEqual(errors, [], 'Uncaught browser errors');
+              assert.equal(errors.length, 0, 'Uncaught browser errors: ' + errors.join(' | '));
               report.push('PASS: ' + label);
             } catch (e) {
               failures.push(label);
@@ -224,6 +224,7 @@ jobs:
           try {
             await probe('Calendar synthetic review', '/calendar-layout-review.html', async p => {
               await attached(p, 'iframe');
+              await p.frameLocator('#sampleFrame').locator('html[data-layout-review-ready="true"]').waitFor({ state: 'attached', timeout: 15000 });
               assert.match(await p.title(), /calendar|layout|review/i);
             });
             await probe('Living Scenes collections', '/living-scenes/', async p => {
