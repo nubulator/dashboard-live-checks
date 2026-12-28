@@ -198,15 +198,23 @@ jobs:
           const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block', timezoneId: 'America/New_York' });
           const report = [], failures = [];
           // No real calendar, photo, camera, Google, Firebase or other account traffic.
-          await context.route('**/*', route => {
+          async function isolate(ctx) {
+          await ctx.route('**/*', route => {
             const req = route.request(), url = new URL(req.url());
             if (url.origin !== origin || !['GET', 'HEAD'].includes(req.method())) return route.abort();
             if (req.isNavigationRequest() && req.frame().parentFrame()) return route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Isolated test frame</title>' });
             return route.continue();
           });
-          await context.routeWebSocket('**/*', socket => socket.close());
-          async function probe(label, pathname, inspect) {
-            const page = await context.newPage();
+          await ctx.routeWebSocket('**/*', socket => socket.close());
+          }
+          await isolate(context);
+          // Playwright's service-worker blocking shim reads navigator.serviceWorker,
+          // which itself throws in an opaque sandbox. The generated fixture contains
+          // no service-worker or auth script; use a separate fresh context for it.
+          const reviewContext = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'allow', timezoneId: 'America/New_York' });
+          await isolate(reviewContext);
+          async function probe(label, pathname, inspect, ctx = context) {
+            const page = await ctx.newPage();
             const errors = [];
             page.on('pageerror', e => errors.push(e.message.split('\n')[0]));
             try {
@@ -226,7 +234,7 @@ jobs:
               await attached(p, 'iframe');
               await p.frameLocator('#sampleFrame').locator('html[data-layout-review-ready="true"]').waitFor({ state: 'attached', timeout: 15000 });
               assert.match(await p.title(), /calendar|layout|review/i);
-            });
+            }, reviewContext);
             await probe('Living Scenes collections', '/living-scenes/', async p => {
               for (const key of ['new-year', 'sarasota', 'napa', 'sedona']) await attached(p, 'a[href*="game=' + key + '"]');
               await attached(p, 'a[href*="backyard.html"], #openBackyard');
