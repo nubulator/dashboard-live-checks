@@ -150,18 +150,13 @@ jobs:
             ]);
             for (const result of dashboards) if (result.status === 'rejected') throw result.reason;
             const room = await open(basement + 'games.html');
-            const filenames = ['kings', 'euchre', 'trivia', 'music', 'survey', 'casino', 'last-call', 'bernie', 'test-games'];
+            const filenames = ['kings', 'euchre', 'trivia', 'music', 'survey', 'casino', 'last-call', 'bernie', 'retro-arcade', 'ison-retro', 'party-night'];
             for (const name of filenames) {
-              const link = room.locator('a[href$="/' + name + '.html"], a[href="' + name + '.html"]').first();
-              const href = await link.getAttribute('href', { timeout: 6000 });
+              const hrefs = await room.locator('a[href]').evaluateAll(nodes => nodes.map(n => n.getAttribute('href')));
+              const matched = hrefs.find(h => new URL(h, room.url()).pathname.endsWith('/' + name + '.html'));
+              if (!matched) throw Error('Missing Game Room link: ' + name);
+              const href = matched;
               const game = await open(new URL(href, room.url()).href);
-              if (name === 'test-games') {
-                const familyLink = game.getByRole('link', { name: /open the family room/i });
-                const familyHref = await familyLink.getAttribute('href', { timeout: 6000 });
-                const family = await open(new URL(familyHref, game.url()).href);
-                await family.getByRole('link', { name: /Game Room/i }).first().waitFor();
-                await family.close();
-              }
               if (name === 'bernie') {
                 await game.getByRole('heading', { name: /Bernie Bernie/i }).waitFor({ timeout: 15000 });
                 report.push('Bernie Bernie redirect rendered the external landing screen');
@@ -175,6 +170,13 @@ jobs:
               }
               await game.close();
             }
+            // Prototype lounge is retained as a direct route, no longer a main-room tile.
+            const prototype = await open(basement + 'test-games.html');
+            const familyHref = await prototype.getByRole('link', { name: /open the family room/i }).getAttribute('href');
+            const family = await open(new URL(familyHref, prototype.url()).href);
+            await family.getByRole('link', { name: /Game Room/i }).first().waitFor({ timeout: 10000 });
+            await family.close();
+            await prototype.close();
             report.push('Unattended Chromium navigation completed');
             if (failedControls.length) throw Error('Failed dashboard controls: ' + failedControls.join(', '));
           } finally {
@@ -183,4 +185,82 @@ jobs:
             appendFileSync(process.env.GITHUB_STEP_SUMMARY, '# Live dashboard browser check\n\n' + output + '\n');
             await browser.close();
           }
+          JS
+      - name: Inspect connected Family Hub surfaces without family data
+        if: always()
+        run: |
+          node --input-type=module <<'JS'
+          import { chromium } from 'playwright';
+          import { appendFileSync } from 'node:fs';
+          import assert from 'node:assert/strict';
+          const origin = 'https://isonfamilyhome.com';
+          const browser = await chromium.launch({ channel: 'chrome' });
+          const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, serviceWorkers: 'block', timezoneId: 'America/New_York' });
+          const report = [], failures = [];
+          // No real calendar, photo, camera, Google, Firebase or other account traffic.
+          await context.route('**/*', route => {
+            const req = route.request(), url = new URL(req.url());
+            if (url.origin !== origin || !['GET', 'HEAD'].includes(req.method())) return route.abort();
+            if (req.isNavigationRequest() && req.frame().parentFrame()) return route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Isolated test frame</title>' });
+            return route.continue();
+          });
+          await context.routeWebSocket('**/*', socket => socket.close());
+          async function probe(label, pathname, inspect) {
+            const page = await context.newPage();
+            const errors = [];
+            page.on('pageerror', e => errors.push(e.message.split('\n')[0]));
+            try {
+              const response = await page.goto(origin + pathname, { waitUntil: 'domcontentloaded', timeout: 30000 });
+              assert.ok(response?.ok(), 'HTTP ' + response?.status());
+              await inspect(page);
+              assert.deepEqual(errors, [], 'Uncaught browser errors');
+              report.push('PASS: ' + label);
+            } catch (e) {
+              failures.push(label);
+              report.push('FAIL: ' + label + ' — ' + e.message.split('\n')[0]);
+            } finally { await page.close(); }
+          }
+          const attached = (page, selector) => page.locator(selector).first().waitFor({ state: 'attached', timeout: 12000 });
+          try {
+            await probe('Calendar synthetic review', '/calendar-layout-review.html', async p => {
+              await attached(p, 'iframe');
+              assert.match(await p.title(), /calendar|layout|review/i);
+            });
+            await probe('Living Scenes collections', '/living-scenes/', async p => {
+              for (const key of ['new-year', 'sarasota', 'napa', 'sedona']) await attached(p, 'a[href*="game=' + key + '"]');
+              await attached(p, 'a[href*="backyard.html"], #openBackyard');
+              await attached(p, 'a[href*="blacklick"]');
+              await attached(p, 'a[href*="holiday-tv/open"]');
+            });
+            for (const [key, name] of [['new-year','New Year'], ['sarasota','Sarasota'], ['napa','Napa'], ['sedona','Sedona']]) {
+              await probe(name + ' Search & Find', '/living-scenes/hunts/?game=' + key, async p => {
+                assert.match(await p.locator('#title').innerText(), new RegExp(name, 'i'));
+                await p.waitForFunction(() => document.querySelector('#art')?.naturalWidth > 0, null, { timeout: 25000 });
+                await p.locator('#start').click();
+                await p.locator('#hint').waitFor({ state: 'visible' });
+                await p.locator('#zoom').click();
+                await p.locator('#hint').click();
+              });
+            }
+            await probe('Ison Show 11 briefing, radar and camera controls', '/tablet-ambient/', async p => {
+              for (const id of ['briefing','tomorrowEvents','openRadar','openCameras','nextScene','settings']) await attached(p, '#' + id);
+              await p.locator('#settings').click();
+              await p.locator('#preferences').waitFor({ state: 'visible' });
+              await p.locator('#cancel').click();
+              await p.locator('#preferences').waitFor({ state: 'hidden' });
+              const version = await p.evaluate(async () => (await (await fetch('version.json')).json()).version);
+              assert.ok(version);
+              const script = await p.locator('script[src*="display.js"]').getAttribute('src');
+              assert.equal(new URL(script, p.url()).searchParams.get('v'), version);
+            });
+            await probe('Screensaver Studio', '/screensaver/', p => attached(p, '#start'));
+            await probe('Recipe Center', '/cooking.html', p => attached(p, 'body'));
+            await probe('Trip Planner', '/trip-planner/', p => attached(p, '#app'));
+          } finally {
+            const output = report.map(line => '- ' + line).join('\n');
+            console.log(output);
+            appendFileSync(process.env.GITHUB_STEP_SUMMARY, '\n# Family Hub isolated browser checks\n\n' + output + '\n');
+            await browser.close();
+          }
+          if (failures.length) throw Error('Failed Family Hub checks: ' + failures.join(', '));
           JS
